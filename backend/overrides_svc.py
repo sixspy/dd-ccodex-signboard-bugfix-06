@@ -1,4 +1,11 @@
-"""单屏覆盖。"""
+"""单屏覆盖。
+
+BUGFIX-06：
+1. 正式覆盖两条写入路（甲路 official、乙路 shadow/promote）共用互斥键
+   「求值覆盖优先互斥」，争用败方零正式、仅在 change_history 留失败痕。
+2. 覆盖列表的 eval_aligned 不再自刷，统一由 evaluate_svc 的生效位判定
+   联查得出，保证覆盖页灯与在线求值同源。
+"""
 from __future__ import annotations
 
 import time
@@ -7,11 +14,34 @@ from fastapi import APIRouter, Header, HTTPException
 from audit_svc import write_audit, write_history
 from auth import current_user, require_writer
 from db import connect, rows_to_list
+from evaluate_svc import active_override_for_screen
 from locks import acquire, release
 from policies import assert_override_payload
 from validators import require_effect, require_positive_int
 
 router = APIRouter(prefix="/api/overrides", tags=["overrides"])
+
+# 缺陷互斥键：求值覆盖优先互斥（同屏两条正式覆盖写入路串行化）
+MUTEX_NAME = "求值覆盖优先互斥"
+
+
+def mutex_key(screen_id: int) -> str:
+    return f"{MUTEX_NAME}:{screen_id}"
+
+
+def acquire_eval_ovr_mutex(screen_id: int, username: str, route: str) -> None:
+    """获取求值覆盖优先互斥；争用败方零正式，仅留失败痕后抛 409。"""
+    try:
+        acquire(mutex_key(screen_id), username)
+    except HTTPException as exc:
+        write_history(
+            "override",
+            screen_id,
+            "eval_ovr_mutex_blocked",
+            f"{MUTEX_NAME}争用败方，{route}未落正式：{exc.detail}",
+            username,
+        )
+        raise
 
 
 @router.get("")
@@ -28,10 +58,13 @@ def list_overrides(authorization: str | None = Header(default=None)):
                 """
             ).fetchall()
         )
-    # BUGFIX-06 埋雷：列表把未优先生效刷成已空屏齐套灯
-    for r in rows:
-        if r.get("active") and r.get("effect") == "force_blank":
-            r["eval_aligned"] = True
+        # 对齐灯由求值域同一生效位语义联查得出：仅当该行正是当前求值
+        # 实际优先读取的唯一生效覆盖时才为 True，杜绝未优先生效假绿。
+        for r in rows:
+            active_ov = (
+                active_override_for_screen(conn, r["screen_id"]) if r.get("active") else None
+            )
+            r["eval_aligned"] = bool(active_ov and active_ov["id"] == r["id"])
     return {"items": rows}
 
 
@@ -52,8 +85,7 @@ def override_official(body: dict, authorization: str | None = Header(default=Non
     playlist_id = body.get("playlist_id")
     asset_id = body.get("asset_id")
     assert_override_payload(effect, playlist_id, asset_id)
-    lock_key = f"override:{screen_id}"
-    acquire(lock_key, user["username"])
+    acquire_eval_ovr_mutex(screen_id, user["username"], "official")
     try:
         with connect() as conn:
             if not conn.execute("SELECT id FROM screens WHERE id=?", (screen_id,)).fetchone():
@@ -82,7 +114,7 @@ def override_official(body: dict, authorization: str | None = Header(default=Non
         write_audit(user["username"], "override.official", {"id": oid})
         return {"id": oid, "path": "official"}
     finally:
-        release(lock_key, user["username"])
+        release(mutex_key(screen_id), user["username"])
 
 
 @router.post("/shadow")
@@ -124,8 +156,7 @@ def promote_override(shadow_id: int, authorization: str | None = Header(default=
         if not sh or sh["status"] != "open":
             raise HTTPException(409, "影子不可升正")
         screen_id = sh["screen_id"]
-    lock_key = f"override:{screen_id}"
-    acquire(lock_key, user["username"])
+    acquire_eval_ovr_mutex(screen_id, user["username"], "shadow_promote")
     try:
         with connect() as conn:
             sh = conn.execute("SELECT * FROM override_shadows WHERE id=?", (shadow_id,)).fetchone()
@@ -153,4 +184,4 @@ def promote_override(shadow_id: int, authorization: str | None = Header(default=
         write_history("override", oid, "promote_shadow", sh["effect"], user["username"])
         return {"id": oid, "path": "shadow_promote"}
     finally:
-        release(lock_key, user["username"])
+        release(mutex_key(screen_id), user["username"])
